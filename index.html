@@ -148,7 +148,8 @@ label.f input,label.f select{min-height:44px;border:1px solid var(--rule);border
   <main id="main"></main>
   <footer>This page works offline once loaded. The check file you open stays on this phone and is never uploaded anywhere.</footer>
 </div>
-<input type="file" id="fileIn" hidden>
+<input type="file" id="fileIn" multiple hidden>
+<input type="file" id="photoIn" accept="image/*" multiple hidden>
 <div class="ck" id="check" hidden role="dialog" aria-modal="true" aria-labelledby="ckTitle">
   <div class="ckbar"><button class="x" data-act="ckclose" aria-label="Close checking">✕</button><div class="t"><b id="ckTitle">Check receipts</b><span id="ckCount"></span></div><button data-act="ckskip" id="ckSkip">Skip</button></div>
   <div class="ckbody" id="ckBody"></div>
@@ -265,64 +266,106 @@ async function zipIndex(file) {
   }
   return out;
 }
+// ---------- what was picked: one zip, one pack.json, or pack.json and photos together ----------
+const isJson = (f) => /\.json$/i.test(f.name || '') || f.type === 'application/json';
+const isImg = (f) => /^image\//.test(f.type || '') || /\.(jpe?g|png|webp)$/i.test(f.name || '');
+const keyOf = (name) => String(name || '').split('/').pop().replace(/\.(jpe?g|png|webp)$/i, '');
+function neededKeys(pack = S.pack) { return new Set((pack ? pack.entries : []).map((e) => e.photo).filter(Boolean)); }
+async function storedKeys(fid) {
+  const out = new Set();
+  try {
+    const d = await db();
+    const keys = await new Promise((res, rej) => { const r = d.transaction(['photos'], 'readonly').objectStore('photos').getAllKeys(IDBKeyRange.bound(fid + '/', fid + '/￿')); r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error); });
+    for (const k of keys) out.add(String(k).slice(fid.length + 1));
+  } catch {}
+  if (S.mem && fid === S.fileId) for (const k of S.mem.keys()) out.add(k);
+  return out;
+}
+// copy photos onto this phone (8 at a time), only the ones this check file uses
+async function storePhotos(fid, getters, need) {
+  let failed = 0, skipped = 0, mem = null;
+  const want = getters.filter(([k]) => { if (need.size && !need.has(k)) { skipped++; return false; } return true; });
+  S.loading = { stage: 'Copying photos onto this phone', done: 0, total: want.length }; render();
+  for (let i = 0; i < want.length; i += 8) {
+    const batch = [];
+    for (const [k, g] of want.slice(i, i + 8)) { try { batch.push([k, await g()]); } catch { failed++; } }
+    if (!mem) {
+      try { await tx(['photos'], 'readwrite', (st) => { for (const [k, bl] of batch) st('photos').put(bl, fid + '/' + k); }); }
+      catch { mem = new Map(); }
+    }
+    if (mem) for (const [k, bl] of batch) mem.set(k, bl);
+    S.loading.done = Math.min(want.length, i + 8); render();
+  }
+  return { failed, skipped, mem };
+}
+const readCopy = (f) => async () => new Blob([await f.arrayBuffer()], { type: f.type || 'image/jpeg' });
+async function openPicked(list) {
+  const files = [...list];
+  if (!files.length) return;
+  if (files.length === 1 && !isImg(files[0])) return openFile(files[0]);
+  const json = files.find(isJson), imgs = files.filter(isImg);
+  if (json) return openFile(json, { images: imgs });
+  if (S.pack) return addPhotos(imgs);
+  S.error = 'Those were only photos. Select pack.json as well, or open pack.json first and then tap Add photos.';
+  render();
+}
+async function addPhotos(list) {
+  const imgs = [...list].filter(isImg);
+  if (!S.pack || !imgs.length) return;
+  const need = neededKeys();
+  const { failed, skipped, mem } = await storePhotos(S.fileId, imgs.map((f) => [keyOf(f.name), readCopy(f)]), need);
+  if (mem) { S.mem = S.mem || new Map(); for (const [k, v] of mem) S.mem.set(k, v); S.noStore = true; }
+  const have = [...await storedKeys(S.fileId)].filter((k) => need.has(k)).length;
+  const m = meta(); if (m) await saveMeta({ ...m, photoCount: have });
+  clearUrls(); S.loading = null; S.ck.shown = null; render();
+  toast(`${have} of ${need.size} photos now on this phone.` + (skipped ? ` ${skipped} didn't belong to this check file.` : '') + (failed ? ` ${failed} couldn't be read.` : ''));
+}
 async function openFile(file, opts = {}) {
   S.loading = { stage: 'Reading the file', done: 0, total: 0, mb: Math.round((file.size || 0) / 1048576) }; S.error = null; S.view = 'main'; render();
   try {
     if (!file.size) throw new Error('the file is empty (it may still be downloading)');
     const first = new Uint8Array(await file.slice(0, 2).arrayBuffer());
     let pack, getters = [];
-    if (first[0] === 0x7b) { // '{' : the JSON version, photos inside as data URLs
+    if (first[0] === 0x7b) { // '{' : pack.json on its own, or the JSON version with photos inside
       pack = JSON.parse(await file.text());
       for (const [k, v] of Object.entries(pack.photos || {})) getters.push([k, async () => dataUrlToBlob(v)]);
       delete pack.photos;
+      for (const f of opts.images || []) getters.push([keyOf(f.name), readCopy(f)]);
     } else if (first[0] === 0x50 && first[1] === 0x4b) { // 'PK' : zip
       const items = await zipIndex(file);
-      const pj = items.find((x) => x.name === 'pack.json');
+      const pj = items.find((x) => keyOf(x.name) === 'pack' || /(^|\/)pack\.json$/.test(x.name));
       if (!pj) throw new Error('no pack.json inside');
       if (items.some((x) => x.method !== 0)) throw new Error('the zip was re-compressed after saving');
       pack = JSON.parse(await file.slice(pj.start, pj.start + pj.csize).text());
-      for (const it of items) {
-        const m = /^photos\/(.+)\.jpg$/.exec(it.name);
-        if (m) getters.push([m[1], async () => new Blob([await file.slice(it.start, it.start + it.csize).arrayBuffer()], { type: 'image/jpeg' })]);
-      }
+      for (const it of items) if (/\.jpe?g$/i.test(it.name)) getters.push([keyOf(it.name), async () => new Blob([await file.slice(it.start, it.start + it.csize).arrayBuffer()], { type: 'image/jpeg' })]);
     } else throw new Error('not a check file (unknown format)');
     if (!pack || pack.kind !== 'sunmill-check' || !Array.isArray(pack.entries)) throw new Error('not a check file');
     const fid = String(pack.id);
     const existing = meta(fid);
-    // copy every photo onto this phone now, while the file can be read
-    S.loading = { stage: 'Copying photos onto this phone', done: 0, total: getters.length };
-    render();
-    let mem = null, stored = 0, failed = 0;
-    for (let i = 0; i < getters.length; i += 8) {
-      const batch = [];
-      for (const [k, g] of getters.slice(i, i + 8)) { try { batch.push([k, await g()]); } catch { failed++; } }
-      if (!mem) {
-        try { await tx(['photos'], 'readwrite', (st) => { for (const [k, b] of batch) st('photos').put(b, fid + '/' + k); }); stored += batch.length; }
-        catch { mem = new Map(); }
-      }
-      if (mem) for (const [k, b] of batch) mem.set(k, b);
-      S.loading.done = Math.min(getters.length, i + 8); render();
-    }
-    const photoCount = getters.length - failed;
-    const m = existing
-      ? { ...existing, label: pack.label, photoCount, count: pack.entries.length }
-      : { id: fid, label: pack.label, filename: pack.filename, madeAt: pack.madeAt, addedAt: Date.now(), count: pack.entries.length, photoCount, checks: [{ n: 1, createdAt: Date.now() }], current: 1 };
-    try { await put1('packs', fid, pack); } catch { mem = mem || new Map(); }
-    await saveMeta(m);
+    const need = neededKeys(pack);
+    const { mem } = await storePhotos(fid, getters, need);
+    const m0 = existing
+      ? { ...existing, label: pack.label, count: pack.entries.length }
+      : { id: fid, label: pack.label, filename: pack.filename, madeAt: pack.madeAt, addedAt: Date.now(), count: pack.entries.length, photoCount: 0, checks: [{ n: 1, createdAt: Date.now() }], current: 1 };
+    let mem2 = mem;
+    try { await put1('packs', fid, pack); } catch { mem2 = mem2 || new Map(); }
     clearUrls();
-    S.fileId = fid; S.pack = pack; S.check = m.current || 1; S.mem = mem; S.noStore = !!mem;
+    S.fileId = fid; S.pack = pack; S.check = m0.current || 1; S.mem = mem2; S.noStore = !!mem2;
+    const have = [...await storedKeys(fid)].filter((k) => need.has(k)).length;
+    const m = { ...m0, photoCount: have };
+    await saveMeta(m);
     if (opts.migrateFrom) { // progress from the older version of this page goes into Check 1
       try { const v = JSON.parse(localStorage.getItem(opts.migrateFrom) || 'null'); if (v && v.edits) localStorage.setItem(stKey(fid, 1), JSON.stringify(v)); } catch {}
     }
     loadState();
     try { localStorage.setItem('rc2:current', fid); } catch {}
     S.loading = null; render();
-    if (!opts.quiet) toast(existing ? `${pack.label} was already on this phone. Your checks are kept.` : `Opened ${pack.label}: ${pack.entries.length} entries, ${photoCount} photos.`);
+    if (!opts.quiet) toast(existing ? `${pack.label} was already on this phone. Your checks are kept. ${have} of ${need.size} photos loaded.` : `Opened ${pack.label}: ${pack.entries.length} entries, ${have} of ${need.size} photos.`);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   } catch (e) {
     console.error(e);
     S.loading = null;
-    S.error = `That file couldn't be opened (${e && e.message ? e.message : 'unknown problem'}). Pick the file whose name ends in “check file”, exactly as it was saved.`;
+    S.error = `That file couldn't be opened (${e && e.message ? e.message : 'unknown problem'}). If the zip won't open, unzip it and select pack.json and all the photos together.`;
     render();
   }
 }
@@ -374,7 +417,8 @@ const HOWTO = `<div class="notice"><b>How to find the check file</b><ol>
   <li>Tap <b>Open check file</b>.</li>
   <li><b>iPhone:</b> tap Browse, then Drive (Google Drive app), or On My iPhone if you saved it from WhatsApp.</li>
   <li><b>Android:</b> tap the ☰ menu, then Drive, or Downloads if you saved it from WhatsApp.</li>
-  <li>Pick the file whose name ends in <b>check file</b>.</li></ol></div>`;
+  <li>Pick the file whose name ends in <b>check file</b>.</li></ol>
+  <p class="hint" style="margin-top:8px"><b>If the zip won't open:</b> unzip it, tap Open check file, and select <b>pack.json and all the photos</b> together (long-press one, then Select all). If they're in different folders, pick pack.json first, then use Add photos.</p></div>`;
 function render() {
   $('#filesBtn').hidden = !S.lib.length || S.view === 'files';
   if (S.view === 'files') { renderFiles(); renderCheck(); return; }
@@ -394,10 +438,10 @@ function render() {
   $('#sub').innerHTML = `Made ${esc(dtstr(p.madeAt))} · ${p.entries.length} entries · ${m.photoCount} photos<br><span class="checkline">Check ${S.check}${m.checks.length > 1 ? ` of ${m.checks.length}` : ''}</span>`;
   $('#fDone').textContent = done; $('#fLeft').textContent = left; $('#fFlag').textContent = all.filter((e) => e.orange).length;
   const unsent = Object.keys(S.edits).length && S.changedAt > S.sentAt;
-  const withPhoto = p.entries.filter((e) => e.photo).length;
+  const need = neededKeys(p);
   let h = `${S.error ? `<div class="notice bad">${esc(S.error)}</div>` : ''}${loadingHtml()}
-    ${!m.photoCount && p.entries.length ? '<div class="notice flag"><b>This check file has no photos in it.</b> The figures can still be checked, but the receipts can\'t be shown. Ask for the check file to be made again with the updated receipts app.</div>' : ''}
-    ${m.photoCount && withPhoto < p.entries.filter((e) => e.source !== 'manual').length ? `<div class="notice">${p.entries.filter((e) => e.source !== 'manual').length - withPhoto} entries have no photo in this file.</div>` : ''}
+    ${!need.size && p.entries.length ? '<div class="notice flag"><b>This check file has no photos in it.</b> The figures can still be checked, but the receipts can\'t be shown. Ask for the check file to be made again with the updated receipts app.</div>' : ''}
+    ${need.size && m.photoCount < need.size ? `<div class="notice flag"><b>${m.photoCount} of ${need.size} photos loaded.</b> Tap <b>Add photos</b> and select all the photos from the unzipped folder (long-press one, then Select all). You can add them in several goes.<div class="stack" style="margin:10px 0 0"><button class="btn primary" data-act="addphotos">Add photos</button></div></div>` : ''}
     ${S.noStore ? '<div class="notice">This phone would not save the photos, so if you close the page you will need to open the file again. Your ticks are still kept.</div>' : ''}
     <div class="stack">
       <button class="btn primary" data-act="check" ${all.length ? '' : 'disabled'}>✓ Check receipts${left ? ` · ${left} to check` : ' · all checked'}</button>
@@ -427,7 +471,7 @@ function renderFiles() {
     <div class="stack"><button class="btn primary" data-act="open" ${S.loading ? 'disabled' : ''}>Open a new check file</button>${S.pack ? `<button class="btn ghost" data-act="back">Back to ${esc(S.pack.label)} · Check ${S.check}</button>` : ''}</div>`;
   if (!files.length) h += '<div class="notice">No check files on this phone yet.</div>' + HOWTO;
   for (const f of files) {
-    h += `<section class="file"><h2>${esc(f.label)}</h2><div class="meta">Made ${esc(dtstr(f.madeAt))} · ${f.count} entries · ${f.photoCount} photos${f.photoCount ? '' : ' (none in the file)'}</div>`;
+    h += `<section class="file"><h2>${esc(f.label)}</h2><div class="meta">Made ${esc(dtstr(f.madeAt))} · ${f.count} entries · ${f.photoCount} photos on this phone</div>`;
     for (const c of f.checks.slice().sort((a, b) => b.n - a.n)) {
       const st = countDone(f.id, c.n), on = f.id === S.fileId && c.n === S.check;
       h += `<button class="chk${on ? ' on' : ''}" data-act="switch" data-fid="${esc(f.id)}" data-n="${c.n}">
@@ -485,12 +529,12 @@ function renderCheck() {
           <div class="zoom"><button data-act="ckzout" aria-label="Zoom out">−</button><button data-act="ckzin" aria-label="Zoom in">+</button></div></div>
         <div class="cklower" id="ckLower"></div>
       </div><div class="ckbtns" id="ckBtns"></div>`;
-    const noPhoto = e.source === 'manual' ? 'Typed in by hand, so there is no photo.' : (meta() && !meta().photoCount ? 'This check file has no photos in it. Ask for it to be made again with the updated receipts app.' : 'No photo in the file for this entry.');
+    const noPhoto = e.source === 'manual' ? 'Typed in by hand, so there is no photo.' : (!neededKeys().size ? 'This check file has no photos in it. Ask for it to be made again with the updated receipts app.' : 'No photo in the file for this entry.');
     $('#ckPhoto').innerHTML = `<div class="ckph">${e.photo ? 'Loading photo…' : noPhoto}</div>`;
     if (e.photo) photoUrl(e.photo).then((u) => {
       if (!S.ck.open || S.ck.id !== e.id) return;
       const box = $('#ckPhoto'); if (!box) return;
-      box.innerHTML = u ? `<div class="inner"><img id="ckImg" alt="Receipt photo" draggable="false" src="${esc(u)}"></div>` : `<div class="ckph">This photo isn't saved on this phone. Open the check file again from Files.</div>`;
+      box.innerHTML = u ? `<div class="inner"><img id="ckImg" alt="Receipt photo" draggable="false" src="${esc(u)}"></div>` : `<div class="ckph">This photo isn't on this phone yet. Close this screen and tap Add photos.</div>`;
     });
   }
   const key = JSON.stringify([e.date, e.name, e.gross, e.vat, e.vatMode, e.payment, e.category, e.orange, e.checked]);
@@ -710,6 +754,7 @@ document.addEventListener('click', (ev) => {
   else if (act === 'files') { S.view = 'files'; S.error = null; render(); window.scrollTo(0, 0); }
   else if (act === 'back') { S.view = 'main'; render(); window.scrollTo(0, 0); }
   else if (act === 'switch') { switchTo(el.dataset.fid, +el.dataset.n).then(() => window.scrollTo(0, 0)); }
+  else if (act === 'addphotos') $('#photoIn').click();
   else if (act === 'newrev') newRevision();
   else if (act === 'restart') {
     if (el.dataset.sure) startAgain();
@@ -744,7 +789,8 @@ document.addEventListener('keydown', (ev) => {
   }
   if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('.row')) { ev.preventDefault(); ev.target.click(); }
 });
-$('#fileIn').addEventListener('change', (ev) => { const f = ev.target.files[0]; ev.target.value = ''; if (f) openFile(f); });
+$('#fileIn').addEventListener('change', (ev) => { const f = [...ev.target.files]; ev.target.value = ''; if (f.length) openPicked(f); });
+$('#photoIn').addEventListener('change', (ev) => { const f = [...ev.target.files]; ev.target.value = ''; if (f.length) addPhotos(f); });
 
 render();
 (async () => {
