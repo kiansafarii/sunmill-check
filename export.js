@@ -300,7 +300,40 @@
     return out;
   }
 
-  const api = { build, serial, zipStore, unzipStore };
+  /* Uncompressed zip as a Blob made of the pieces, so big check files never sit in memory as one copy.
+   * files: [{name, data: string | Blob | Uint8Array}] */
+  async function zipBlob(files) {
+    const enc = new TextEncoder(); const parts = []; const central = []; let offset = 0;
+    const DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1;
+    for (const f of files) {
+      let bytes = null, body = f.data;
+      if (typeof body === 'string') bytes = enc.encode(body);
+      else if (body instanceof Uint8Array) bytes = body;
+      else bytes = new Uint8Array(await body.arrayBuffer());
+      const crc = crc32(bytes), size = bytes.length;
+      if (!(body instanceof Blob)) body = bytes;
+      bytes = null;
+      const name = enc.encode(f.name);
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);
+      h.setUint16(12, DOS_DATE, true); h.setUint32(14, crc, true); h.setUint32(18, size, true); h.setUint32(22, size, true);
+      h.setUint16(26, name.length, true);
+      parts.push(new Uint8Array(h.buffer), name, body);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+      c.setUint16(14, DOS_DATE, true); c.setUint32(16, crc, true); c.setUint32(20, size, true); c.setUint32(24, size, true);
+      c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
+      central.push(new Uint8Array(c.buffer), name);
+      offset += 30 + name.length + size;
+    }
+    const cdSize = central.reduce((n, a) => n + a.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+    end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+    return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
+  }
+
+  const api = { build, serial, zipStore, zipBlob, unzipStore };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SunMillExport = api;
 })(typeof window !== 'undefined' ? window : globalThis);

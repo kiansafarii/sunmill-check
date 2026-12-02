@@ -20,6 +20,7 @@
   --paper:light-dark(#f3f6f6,#121d20);--flag:#ff8a1f;--flag-bg:light-dark(#fff0e1,#2a1d10);--flag-ink:light-dark(#8a4200,#ffc58f);
   --warn:light-dark(#6b5a00,#e7d27a);--warn-bg:light-dark(#fbf5d6,#2e2a10);--bad:light-dark(#a3221b,#ff9c94)}
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,-apple-system,sans-serif;overflow-x:clip;-webkit-text-size-adjust:100%}
 .wrap{max-width:760px;margin:0 auto;padding:0 16px}
 button,select,input{font:inherit;color:inherit}
@@ -28,6 +29,21 @@ button{cursor:pointer}
 .serif{font-family:"Libre Caslon Text",Georgia,serif}
 header{padding:20px 0 10px;border-bottom:1px solid var(--rule)}
 .brand{font-weight:600;color:var(--muted);font-size:14px}
+.topline{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.filesbtn{min-height:40px;padding:0 16px;border-radius:999px;border:1px solid var(--teal);background:transparent;color:var(--teal);font-weight:600}
+.checkline{display:inline-block;margin-top:4px;padding:2px 10px;border-radius:999px;background:var(--paper);font-size:13px;font-weight:600}
+.notice.flag{background:var(--flag-bg);color:var(--flag-ink)}
+.file{border-top:1px solid var(--ink);padding:14px 0 6px;margin-top:10px}
+.file h2{font:700 20px/1.2 "Libre Caslon Text",Georgia,serif;margin:0}
+.file .meta{color:var(--muted);font-size:13px;margin:2px 0 8px}
+.chk{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;min-height:50px;padding:8px 12px;margin:6px 0;border:1px solid var(--rule);border-radius:12px;background:var(--bg);text-align:left}
+.chk.on{border-color:var(--teal);background:var(--paper)}
+.chk b{display:block}
+.chk span{font-size:13px;color:var(--muted)}
+.chk em{font-style:normal;font-size:13px;font-weight:600;color:var(--teal);white-space:nowrap}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin:8px 0}
+.bar{height:8px;border-radius:4px;background:var(--rule);overflow:hidden;margin-top:8px}
+.bar i{display:block;height:100%;background:var(--teal)}
 h1{font:700 clamp(28px,8vw,40px)/1.1 "Libre Caslon Text",Georgia,serif;margin:6px 0 4px}
 .sub{color:var(--muted);font-size:14px}
 .figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0 4px}
@@ -120,7 +136,7 @@ label.f input,label.f select{min-height:44px;border:1px solid var(--rule);border
 <body>
 <div class="wrap">
   <header>
-    <div class="brand">Receipt check</div>
+    <div class="topline"><div class="brand">Receipt check</div><button class="filesbtn" data-act="files" id="filesBtn" hidden>Files</button></div>
     <h1 id="title">Open a check file</h1>
     <div class="sub" id="sub">No sign-in and no AI. Everything stays on this phone.</div>
     <dl class="figs" id="figs" hidden>
@@ -153,27 +169,76 @@ const byDate = (a, b) => (isoOk(a.date) ? a.date : '9999').localeCompare(isoOk(b
 const reduced = () => window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
-const S = { pack: null, photos: new Map(), edits: {}, ck: { open: false }, loading: false, error: null, sentAt: 0 };
+const S = { lib: [], fileId: null, pack: null, check: 1, edits: {}, sentAt: 0, changedAt: 0, mem: null, urls: new Map(), ck: { open: false }, loading: null, error: null, view: 'main' };
 
-// ---------- saved on this phone ----------
-const IDB = {
-  open() { return new Promise((res, rej) => { const r = indexedDB.open('receipt-check', 1); r.onupgradeneeded = () => r.result.createObjectStore('files'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
-  async put(key, val) { const db = await IDB.open(); return new Promise((res, rej) => { const t = db.transaction('files', 'readwrite'); t.objectStore('files').put(val, key); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); },
-  async get(key) { const db = await IDB.open(); return new Promise((res, rej) => { const t = db.transaction('files', 'readonly'); const r = t.objectStore('files').get(key); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
-};
-const stateKey = () => 'rc-state:' + S.pack.id;
-function saveState() { try { localStorage.setItem(stateKey(), JSON.stringify({ edits: S.edits, sentAt: S.sentAt, changedAt: Date.now() })); } catch {} }
-function loadState() { try { const v = JSON.parse(localStorage.getItem(stateKey()) || 'null'); S.edits = (v && v.edits) || {}; S.sentAt = (v && v.sentAt) || 0; S.changedAt = (v && v.changedAt) || 0; } catch { S.edits = {}; } }
+// ---------- saved on this phone (IndexedDB): each check file once, its photos one by one ----------
+const DBNAME = 'receipt-check-2';
+let dbp = null;
+function db() {
+  if (!dbp) dbp = new Promise((res, rej) => {
+    const r = indexedDB.open(DBNAME, 1);
+    r.onupgradeneeded = () => { const d = r.result; for (const n of ['files', 'packs', 'photos']) if (!d.objectStoreNames.contains(n)) d.createObjectStore(n); };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  return dbp;
+}
+async function tx(stores, mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction(stores, mode); let out;
+    t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('aborted'));
+    out = fn((n) => t.objectStore(n));
+  });
+}
+const get1 = (store, key) => tx([store], 'readonly', (st) => { const r = st(store).get(key); let v; r.onsuccess = () => { v = r.result; }; return { get v() { return v; } }; }).then((o) => o.v);
+async function getAllFiles() {
+  const d = await db();
+  return new Promise((res, rej) => { const r = d.transaction(['files'], 'readonly').objectStore('files').getAll(); r.onsuccess = () => res(r.result || []); r.onerror = () => rej(r.error); });
+}
+const put1 = (store, key, val) => tx([store], 'readwrite', (st) => { st(store).put(val, key); });
 
-// entries = what the file brought, with this phone's checks and fixes on top
+// progress for each check (revision) of each file: small, so it lives in localStorage
+const stKey = (fid = S.fileId, n = S.check) => `rc2:${fid}#${n}`;
+function readState(fid, n) { try { return JSON.parse(localStorage.getItem(stKey(fid, n)) || 'null') || {}; } catch { return {}; } }
+function saveState() { try { localStorage.setItem(stKey(), JSON.stringify({ edits: S.edits, sentAt: S.sentAt, changedAt: S.changedAt })); } catch {} }
+function loadState() { const v = readState(S.fileId, S.check); S.edits = v.edits || {}; S.sentAt = v.sentAt || 0; S.changedAt = v.changedAt || 0; }
+const meta = (fid = S.fileId) => S.lib.find((f) => f.id === fid);
+async function saveMeta(m) { S.lib = S.lib.filter((f) => f.id !== m.id).concat([m]); await put1('files', m.id, m).catch(() => {}); }
+function countDone(fid, n) {
+  const f = meta(fid); if (!f) return { done: 0, total: 0, unsent: false };
+  const v = readState(fid, n), ed = v.edits || {};
+  let deleted = 0, done = 0;
+  for (const k in ed) { if (ed[k].deleted) deleted++; else if (ed[k].checked) done++; }
+  return { done, total: f.count - deleted, unsent: Object.keys(ed).length > 0 && (v.changedAt || 0) > (v.sentAt || 0), sentAt: v.sentAt || 0 };
+}
+
+// entries = what the file brought, with this check's ticks and fixes on top
 function entries() { return S.pack.entries.map((e) => ({ ...e, ...(S.edits[e.id] || {}) })); }
 const live = () => entries().filter((e) => !e.deleted);
 function getEntry(id) { const e = S.pack.entries.find((x) => x.id === id); return e ? { ...e, ...(S.edits[id] || {}) } : null; }
 function edit(id, patch) { S.edits[id] = { ...(S.edits[id] || {}), ...patch }; S.changedAt = Date.now(); saveState(); render(); }
 
-// ---------- opening a check file ----------
-/* Big check files (hundreds of photos) are read in pieces straight from the file, never all at once,
- * so a phone doesn't run out of memory. Photos are shown from slices of the file itself. */
+// ---------- photos: copied onto the phone when the file is opened, then read from here ----------
+async function photoUrl(k) {
+  if (!k) return null;
+  if (S.urls.has(k)) return S.urls.get(k);
+  let blob = S.mem ? S.mem.get(k) : null;
+  if (!blob) { try { blob = await get1('photos', S.fileId + '/' + k); } catch {} }
+  if (!blob) return null;
+  const u = URL.createObjectURL(blob);
+  S.urls.set(k, u);
+  if (S.urls.size > 24) { const [ok, ou] = S.urls.entries().next().value; URL.revokeObjectURL(ou); S.urls.delete(ok); }
+  return u;
+}
+function clearUrls() { for (const u of S.urls.values()) URL.revokeObjectURL(u); S.urls.clear(); }
+function dataUrlToBlob(src) {
+  const [head, b64] = String(src).split(',');
+  const bin = atob(b64 || ''); const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return new Blob([u], { type: (/data:([^;]+)/.exec(head) || [])[1] || 'image/jpeg' });
+}
+
+/* Big check files (hundreds of photos) are read in pieces straight from the file, never all at once. */
 async function zipIndex(file) {
   const size = file.size;
   const tail = new Uint8Array(await file.slice(Math.max(0, size - 65557)).arrayBuffer());
@@ -193,7 +258,6 @@ async function zipIndex(file) {
     out.push({ name: dec.decode(cd.subarray(p + 46, p + 46 + nlen)), method, csize, off });
     p += 46 + nlen + xlen + clen;
   }
-  // where each file's data starts (after its local header)
   for (const it of out) {
     const h = new DataView(await file.slice(it.off, it.off + 30).arrayBuffer());
     if (h.getUint32(0, true) !== 0x04034b50) throw new Error('damaged zip (header)');
@@ -201,15 +265,15 @@ async function zipIndex(file) {
   }
   return out;
 }
-async function openFile(file, quiet) {
-  S.loading = true; S.error = null; S.loadMb = Math.round((file.size || 0) / 1048576); render();
+async function openFile(file, opts = {}) {
+  S.loading = { stage: 'Reading the file', done: 0, total: 0, mb: Math.round((file.size || 0) / 1048576) }; S.error = null; S.view = 'main'; render();
   try {
-    if (!file.size) throw new Error('the file is empty (it may still be downloading from Drive)');
+    if (!file.size) throw new Error('the file is empty (it may still be downloading)');
     const first = new Uint8Array(await file.slice(0, 2).arrayBuffer());
-    let pack, photos = new Map();
+    let pack, getters = [];
     if (first[0] === 0x7b) { // '{' : the JSON version, photos inside as data URLs
       pack = JSON.parse(await file.text());
-      for (const [k, v] of Object.entries(pack.photos || {})) photos.set(k, v);
+      for (const [k, v] of Object.entries(pack.photos || {})) getters.push([k, async () => dataUrlToBlob(v)]);
       delete pack.photos;
     } else if (first[0] === 0x50 && first[1] === 0x4b) { // 'PK' : zip
       const items = await zipIndex(file);
@@ -219,47 +283,122 @@ async function openFile(file, quiet) {
       pack = JSON.parse(await file.slice(pj.start, pj.start + pj.csize).text());
       for (const it of items) {
         const m = /^photos\/(.+)\.jpg$/.exec(it.name);
-        if (m) photos.set(m[1], URL.createObjectURL(file.slice(it.start, it.start + it.csize, 'image/jpeg')));
+        if (m) getters.push([m[1], async () => new Blob([await file.slice(it.start, it.start + it.csize).arrayBuffer()], { type: 'image/jpeg' })]);
       }
     } else throw new Error('not a check file (unknown format)');
     if (!pack || pack.kind !== 'sunmill-check' || !Array.isArray(pack.entries)) throw new Error('not a check file');
-    for (const u of S.photos.values()) if (String(u).startsWith('blob:')) URL.revokeObjectURL(u);
-    S.pack = pack; S.photos = photos; loadState();
-    S.loading = false; render();
-    if (!quiet) {
-      toast(`Opened ${pack.label}.`);
-      try { await IDB.put('current', file); S.noStore = false; } catch { S.noStore = true; render(); }
+    const fid = String(pack.id);
+    const existing = meta(fid);
+    // copy every photo onto this phone now, while the file can be read
+    S.loading = { stage: 'Copying photos onto this phone', done: 0, total: getters.length };
+    render();
+    let mem = null, stored = 0, failed = 0;
+    for (let i = 0; i < getters.length; i += 8) {
+      const batch = [];
+      for (const [k, g] of getters.slice(i, i + 8)) { try { batch.push([k, await g()]); } catch { failed++; } }
+      if (!mem) {
+        try { await tx(['photos'], 'readwrite', (st) => { for (const [k, b] of batch) st('photos').put(b, fid + '/' + k); }); stored += batch.length; }
+        catch { mem = new Map(); }
+      }
+      if (mem) for (const [k, b] of batch) mem.set(k, b);
+      S.loading.done = Math.min(getters.length, i + 8); render();
     }
+    const photoCount = getters.length - failed;
+    const m = existing
+      ? { ...existing, label: pack.label, photoCount, count: pack.entries.length }
+      : { id: fid, label: pack.label, filename: pack.filename, madeAt: pack.madeAt, addedAt: Date.now(), count: pack.entries.length, photoCount, checks: [{ n: 1, createdAt: Date.now() }], current: 1 };
+    try { await put1('packs', fid, pack); } catch { mem = mem || new Map(); }
+    await saveMeta(m);
+    clearUrls();
+    S.fileId = fid; S.pack = pack; S.check = m.current || 1; S.mem = mem; S.noStore = !!mem;
+    if (opts.migrateFrom) { // progress from the older version of this page goes into Check 1
+      try { const v = JSON.parse(localStorage.getItem(opts.migrateFrom) || 'null'); if (v && v.edits) localStorage.setItem(stKey(fid, 1), JSON.stringify(v)); } catch {}
+    }
+    loadState();
+    try { localStorage.setItem('rc2:current', fid); } catch {}
+    S.loading = null; render();
+    if (!opts.quiet) toast(existing ? `${pack.label} was already on this phone. Your checks are kept.` : `Opened ${pack.label}: ${pack.entries.length} entries, ${photoCount} photos.`);
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   } catch (e) {
     console.error(e);
-    S.loading = false;
+    S.loading = null;
     S.error = `That file couldn't be opened (${e && e.message ? e.message : 'unknown problem'}). Pick the file whose name ends in “check file”, exactly as it was saved.`;
     render();
   }
 }
+async function switchTo(fid, n) {
+  const m = meta(fid); if (!m) return;
+  if (fid !== S.fileId) {
+    let pack = null; try { pack = await get1('packs', fid); } catch {}
+    if (!pack) { toast('That file is no longer saved on this phone. Open it again.'); return; }
+    clearUrls(); S.pack = pack; S.fileId = fid; S.mem = null; S.noStore = false;
+  }
+  S.check = n || m.current || 1;
+  if (m.current !== S.check) await saveMeta({ ...m, current: S.check });
+  loadState();
+  try { localStorage.setItem('rc2:current', fid); } catch {}
+  S.view = 'main'; render();
+}
+async function newRevision() {
+  const m = meta(); if (!m) return;
+  const n = Math.max(...m.checks.map((c) => c.n)) + 1, from = S.check;
+  try { localStorage.setItem(stKey(m.id, n), JSON.stringify({ edits: S.edits, sentAt: 0, changedAt: Object.keys(S.edits).length ? Date.now() : 0 })); } catch {}
+  await saveMeta({ ...m, checks: m.checks.concat([{ n, createdAt: Date.now(), from }]), current: n });
+  S.check = n; loadState(); render();
+  toast(`Started Check ${n}, a copy of Check ${from}. Check ${from} is kept in Files.`);
+}
+function startAgain() {
+  const before = { edits: S.edits, sentAt: S.sentAt, changedAt: S.changedAt };
+  S.edits = {}; S.sentAt = 0; S.changedAt = 0; saveState(); render();
+  toast(`Check ${S.check} cleared.`, 'Undo', () => { S.edits = before.edits; S.sentAt = before.sentAt; S.changedAt = before.changedAt; saveState(); render(); });
+}
+async function removeFile(fid) {
+  const m = meta(fid); if (!m) return;
+  try { await tx(['photos', 'packs', 'files'], 'readwrite', (st) => { st('photos').delete(IDBKeyRange.bound(fid + '/', fid + '/￿')); st('packs').delete(fid); st('files').delete(fid); }); } catch {}
+  for (const c of m.checks) { try { localStorage.removeItem(stKey(fid, c.n)); } catch {} }
+  S.lib = S.lib.filter((f) => f.id !== fid);
+  if (S.fileId === fid) { clearUrls(); S.fileId = null; S.pack = null; S.mem = null; S.edits = {}; try { localStorage.removeItem('rc2:current'); } catch {} }
+  toast(`Removed ${m.label} from this phone.`);
+  render();
+}
 
 // ---------- page ----------
+const dstr = (t) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+const dtstr = (t) => dstr(t) + ', ' + new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+function loadingHtml() {
+  const L = S.loading; if (!L) return '';
+  const pct = L.total ? Math.round(100 * L.done / L.total) : 0;
+  return `<div class="notice"><span class="spin"></span>${esc(L.stage)}${L.total ? ` · ${L.done} of ${L.total}` : (L.mb ? ` (${L.mb} MB)` : '')}…<div class="bar"><i style="width:${pct}%"></i></div><p class="hint">Keep this page open. Large files take a minute or two.</p></div>`;
+}
+const HOWTO = `<div class="notice"><b>How to find the check file</b><ol>
+  <li>Tap <b>Open check file</b>.</li>
+  <li><b>iPhone:</b> tap Browse, then Drive (Google Drive app), or On My iPhone if you saved it from WhatsApp.</li>
+  <li><b>Android:</b> tap the ☰ menu, then Drive, or Downloads if you saved it from WhatsApp.</li>
+  <li>Pick the file whose name ends in <b>check file</b>.</li></ol></div>`;
 function render() {
+  $('#filesBtn').hidden = !S.lib.length || S.view === 'files';
+  if (S.view === 'files') { renderFiles(); renderCheck(); return; }
   const p = S.pack;
   $('#figs').hidden = !p;
   if (!p) {
     $('#title').textContent = 'Open a check file';
     $('#sub').textContent = 'No sign-in and no AI. Everything stays on this phone.';
-    $('#main').innerHTML = `${S.error ? `<div class="notice bad">${esc(S.error)}</div>` : ''}
-      <div class="stack"><button class="btn primary" data-act="open" ${S.loading ? 'disabled' : ''}>${S.loading ? `<span class="spin"></span>Opening${S.loadMb ? ` (${S.loadMb} MB)` : ''}…` : 'Open check file'}</button></div>
-      <div class="notice"><b>How to find it</b><ol>
-        <li>Tap <b>Open check file</b>, then <b>Browse</b>.</li>
-        <li>Under Locations, tap <b>Drive</b> (you need the Google Drive app, signed in to your Gmail). If it isn't listed, tap <b>…</b> and switch it on.</li>
-        <li>Go to <b>Shared with me</b> and pick the file ending in <b>check file</b>.</li></ol></div>`;
+    $('#main').innerHTML = `${S.error ? `<div class="notice bad">${esc(S.error)}</div>` : ''}${loadingHtml()}
+      <div class="stack"><button class="btn primary" data-act="open" ${S.loading ? 'disabled' : ''}>Open check file</button></div>${HOWTO}`;
     renderCheck();
     return;
   }
+  const m = meta() || { checks: [{ n: 1 }], photoCount: 0 };
   const all = live(), done = all.filter((e) => e.checked).length, left = all.length - done;
   $('#title').textContent = p.label;
-  $('#sub').textContent = `Check file made ${new Date(p.madeAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })} · ${all.length} entries`;
+  $('#sub').innerHTML = `Made ${esc(dtstr(p.madeAt))} · ${p.entries.length} entries · ${m.photoCount} photos<br><span class="checkline">Check ${S.check}${m.checks.length > 1 ? ` of ${m.checks.length}` : ''}</span>`;
   $('#fDone').textContent = done; $('#fLeft').textContent = left; $('#fFlag').textContent = all.filter((e) => e.orange).length;
   const unsent = Object.keys(S.edits).length && S.changedAt > S.sentAt;
-  let h = `${S.noStore ? '<div class="notice">This phone would not save the file, so if you close the page you will need to open the file again. Your ticks are still kept.</div>' : ''}
+  const withPhoto = p.entries.filter((e) => e.photo).length;
+  let h = `${S.error ? `<div class="notice bad">${esc(S.error)}</div>` : ''}${loadingHtml()}
+    ${!m.photoCount && p.entries.length ? '<div class="notice flag"><b>This check file has no photos in it.</b> The figures can still be checked, but the receipts can\'t be shown. Ask for the check file to be made again with the updated receipts app.</div>' : ''}
+    ${m.photoCount && withPhoto < p.entries.filter((e) => e.source !== 'manual').length ? `<div class="notice">${p.entries.filter((e) => e.source !== 'manual').length - withPhoto} entries have no photo in this file.</div>` : ''}
+    ${S.noStore ? '<div class="notice">This phone would not save the photos, so if you close the page you will need to open the file again. Your ticks are still kept.</div>' : ''}
     <div class="stack">
       <button class="btn primary" data-act="check" ${all.length ? '' : 'disabled'}>✓ Check receipts${left ? ` · ${left} to check` : ' · all checked'}</button>
       <button class="btn outline" data-act="send">Send checked file back${unsent ? ' · not sent yet' : ''}</button>
@@ -270,11 +409,35 @@ function render() {
   for (const ym of p.quarter.months) groups.set(ym, []);
   for (const e of entries()) { const ym = isoOk(e.date) ? e.date.slice(0, 7) : null; if (ym && groups.has(ym)) groups.get(ym).push(e); else other.push(e); }
   const block = (title, arr) => `<section class="month"><h2>${esc(title)} <small>${arr.filter((e) => !e.deleted).length} · ${money(arr.filter((e) => !e.deleted).reduce((s, e) => s + (toNum(e.gross) || 0), 0))}</small></h2><ul class="ledger">${arr.sort(byDate).map(rowHtml).join('') || '<li class="row" style="cursor:default;color:var(--muted)"><span></span><span>Nothing here.</span></li>'}</ul></section>`;
-  for (const [ym, arr] of groups) { const [y, m] = ym.split('-').map(Number); h += block(`${MONTHS[m - 1]} ${y}`, arr); }
+  for (const [ym, arr] of groups) { const [y, mm] = ym.split('-').map(Number); h += block(`${MONTHS[mm - 1]} ${y}`, arr); }
   if (other.length) h += block('Whole quarter, no date or outside the quarter', other);
-  h += `<div class="stack" style="margin-top:24px"><button class="btn ghost" data-act="open">Open a different check file</button></div>`;
+  h += `<section class="file" style="margin-top:28px"><h2>This check</h2>
+    <p class="hint">New revision keeps Check ${S.check} as it is and carries on in a copy. Start again clears every tick, fix and deletion in Check ${S.check}.</p>
+    <div class="row2"><button class="btn" data-act="newrev">New revision</button><button class="btn danger" data-act="restart">Start again</button></div>
+    <button class="btn ghost" data-act="files">Files: other check files and revisions</button></section>`;
   $('#main').innerHTML = h;
   renderCheck();
+}
+function renderFiles() {
+  $('#figs').hidden = true;
+  $('#title').textContent = 'Files on this phone';
+  $('#sub').textContent = 'Each check file you open stays here with its revisions, until you remove it.';
+  const files = S.lib.slice().sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  let h = `${S.error ? `<div class="notice bad">${esc(S.error)}</div>` : ''}${loadingHtml()}
+    <div class="stack"><button class="btn primary" data-act="open" ${S.loading ? 'disabled' : ''}>Open a new check file</button>${S.pack ? `<button class="btn ghost" data-act="back">Back to ${esc(S.pack.label)} · Check ${S.check}</button>` : ''}</div>`;
+  if (!files.length) h += '<div class="notice">No check files on this phone yet.</div>' + HOWTO;
+  for (const f of files) {
+    h += `<section class="file"><h2>${esc(f.label)}</h2><div class="meta">Made ${esc(dtstr(f.madeAt))} · ${f.count} entries · ${f.photoCount} photos${f.photoCount ? '' : ' (none in the file)'}</div>`;
+    for (const c of f.checks.slice().sort((a, b) => b.n - a.n)) {
+      const st = countDone(f.id, c.n), on = f.id === S.fileId && c.n === S.check;
+      h += `<button class="chk${on ? ' on' : ''}" data-act="switch" data-fid="${esc(f.id)}" data-n="${c.n}">
+        <div><b>Check ${c.n}${c.from ? ` <span>(copy of Check ${c.from})</span>` : ''}</b><span>${st.done} of ${st.total} checked${st.unsent ? ' · not sent yet' : st.sentAt ? ` · sent ${esc(dstr(st.sentAt))}` : ''}</span></div>
+        <em>${on ? 'Open now' : 'Open'}</em></button>`;
+    }
+    const anyUnsent = f.checks.some((c) => countDone(f.id, c.n).unsent);
+    h += `<button class="btn ghost danger" data-act="remove" data-fid="${esc(f.id)}" data-unsent="${anyUnsent ? 1 : ''}">Remove from this phone</button></section>`;
+  }
+  $('#main').innerHTML = h;
 }
 function rowHtml(e) {
   const d = isoOk(e.date) ? new Date(e.date + 'T12:00:00Z') : null;
@@ -322,8 +485,13 @@ function renderCheck() {
           <div class="zoom"><button data-act="ckzout" aria-label="Zoom out">−</button><button data-act="ckzin" aria-label="Zoom in">+</button></div></div>
         <div class="cklower" id="ckLower"></div>
       </div><div class="ckbtns" id="ckBtns"></div>`;
-    const src = e.photo ? S.photos.get(e.photo) : null;
-    $('#ckPhoto').innerHTML = src ? `<div class="inner"><img id="ckImg" alt="Receipt photo" draggable="false" src="${esc(src)}"></div>` : `<div class="ckph">${e.source === 'manual' ? 'Typed in by hand, so there is no photo.' : 'No photo in the file for this entry.'}</div>`;
+    const noPhoto = e.source === 'manual' ? 'Typed in by hand, so there is no photo.' : (meta() && !meta().photoCount ? 'This check file has no photos in it. Ask for it to be made again with the updated receipts app.' : 'No photo in the file for this entry.');
+    $('#ckPhoto').innerHTML = `<div class="ckph">${e.photo ? 'Loading photo…' : noPhoto}</div>`;
+    if (e.photo) photoUrl(e.photo).then((u) => {
+      if (!S.ck.open || S.ck.id !== e.id) return;
+      const box = $('#ckPhoto'); if (!box) return;
+      box.innerHTML = u ? `<div class="inner"><img id="ckImg" alt="Receipt photo" draggable="false" src="${esc(u)}"></div>` : `<div class="ckph">This photo isn't saved on this phone. Open the check file again from Files.</div>`;
+    });
   }
   const key = JSON.stringify([e.date, e.name, e.gross, e.vat, e.vatMode, e.payment, e.category, e.orange, e.checked]);
   if (S.ck.shown !== key) { $('#ckLower').className = 'cklower'; $('#ckLower').innerHTML = ckFields(e); S.ck.shown = key; }
@@ -502,10 +670,10 @@ function saveBlob(blob, filename) {
 }
 async function sendBack() {
   const p = S.pack;
-  const out = { kind: 'sunmill-checked', version: 1, packId: p.id, quarter: p.quarter.id, rev: p.rev || 1, label: p.label, at: new Date().toISOString(),
+  const out = { kind: 'sunmill-checked', version: 1, packId: p.id, quarter: p.quarter.id, rev: p.rev || 1, check: S.check, label: p.label, at: new Date().toISOString(),
     entries: entries().map((e) => ({ id: e.id, date: e.date, name: e.name, gross: toNum(e.gross), vat: toNum(e.vat), vatMode: e.vatMode, payment: e.payment, category: e.category,
       orange: !!e.orange, flagReason: e.flagReason || '', checked: !!e.checked, corrected: !!e.corrected, deleted: !!e.deleted })) };
-  const name = p.filename.replace(/\.xlsx$/, '') + ' - checked.json';
+  const name = p.filename.replace(/\.xlsx$/, '') + (S.check > 1 ? ` - Check ${S.check}` : '') + ' - checked.json';
   const file = new File([JSON.stringify(out)], name, { type: 'application/json' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); }
@@ -521,7 +689,7 @@ function downloadExcel() {
     const sales = (p.income || []).filter((l) => String(l.name || '').trim() || toNum(l.gross) != null)
       .map((l) => ({ date: '', invoiceNo: '', name: '', desc: l.name, category: l.category, payment: l.payment, gross: toNum(l.gross), vat: toNum(l.vat) ?? (toNum(l.gross) == null ? null : 0), vatMode: 'num', orange: false }));
     const { bytes } = window.SunMillExport.build(p.template, { period: `${p.quarter.label} (${p.quarter.period})`, sales, expenses: exp });
-    saveBlob(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), p.filename);
+    saveBlob(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), S.check > 1 ? p.filename.replace(/\.xlsx$/, ` - Check ${S.check}.xlsx`) : p.filename);
     toast('Excel file downloaded.');
   } catch (e) { console.error(e); toast('Could not build the Excel file.'); }
 }
@@ -538,10 +706,18 @@ function toast(msg, actLabel, act) {
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]'); if (!el) return;
   const act = el.dataset.act;
-  if (act === 'open') {
-    const unsent = S.pack && Object.keys(S.edits).length && S.changedAt > S.sentAt;
-    if (unsent && !el.dataset.sure) { el.dataset.sure = '1'; el.textContent = 'Your checks are not sent back yet. Tap again to open another file anyway'; return; }
-    $('#fileIn').click();
+  if (act === 'open') $('#fileIn').click();
+  else if (act === 'files') { S.view = 'files'; S.error = null; render(); window.scrollTo(0, 0); }
+  else if (act === 'back') { S.view = 'main'; render(); window.scrollTo(0, 0); }
+  else if (act === 'switch') { switchTo(el.dataset.fid, +el.dataset.n).then(() => window.scrollTo(0, 0)); }
+  else if (act === 'newrev') newRevision();
+  else if (act === 'restart') {
+    if (el.dataset.sure) startAgain();
+    else { el.dataset.sure = '1'; el.textContent = 'Tap again to clear'; setTimeout(() => { if (el.isConnected) { delete el.dataset.sure; el.textContent = 'Start again'; } }, 4000); }
+  }
+  else if (act === 'remove') {
+    if (el.dataset.sure) removeFile(el.dataset.fid);
+    else { el.dataset.sure = '1'; el.textContent = el.dataset.unsent ? 'Some checks were not sent back. Tap again to remove anyway' : 'Tap again to remove'; setTimeout(() => { if (el.isConnected) { delete el.dataset.sure; el.textContent = 'Remove from this phone'; } }, 5000); }
   }
   else if (act === 'check') openCheck();
   else if (act === 'openrow') openCheck(el.dataset.id);
@@ -571,7 +747,27 @@ document.addEventListener('keydown', (ev) => {
 $('#fileIn').addEventListener('change', (ev) => { const f = ev.target.files[0]; ev.target.value = ''; if (f) openFile(f); });
 
 render();
-(async () => { try { const b = await IDB.get('current'); if (b) await openFile(b, true); } catch {} })();
+(async () => {
+  try { S.lib = await getAllFiles(); } catch { S.lib = []; }
+  // older version of this page kept one file under 'current'
+  try {
+    const old = await new Promise((res) => {
+      const r = indexedDB.open('receipt-check', 1);
+      r.onupgradeneeded = () => { r.transaction.abort(); };
+      r.onerror = () => res(null);
+      r.onsuccess = () => { const d = r.result; if (!d.objectStoreNames.contains('files')) { d.close(); return res(null); } const q = d.transaction('files').objectStore('files').get('current'); q.onsuccess = () => { d.close(); res(q.result || null); }; q.onerror = () => { d.close(); res(null); }; };
+    });
+    if (old) {
+      let pid = null;
+      try { const first = new Uint8Array(await old.slice(0, 1).arrayBuffer()); if (first[0] === 0x50) { const items = await zipIndex(old); const pj = items.find((x) => x.name === 'pack.json'); if (pj) pid = JSON.parse(await old.slice(pj.start, pj.start + pj.csize).text()).id; } } catch {}
+      if (!pid || !meta(String(pid))) await openFile(old, { quiet: true, migrateFrom: pid ? 'rc-state:' + pid : null });
+      indexedDB.deleteDatabase('receipt-check');
+    }
+  } catch {}
+  let cur = null; try { cur = localStorage.getItem('rc2:current'); } catch {}
+  if (!S.pack && cur && meta(cur)) await switchTo(cur);
+  else render();
+})();
 }
 </script>
 </body>
